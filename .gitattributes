@@ -1,0 +1,7 @@
+# 强制脚本类文件在仓库中始终以 LF 存储，避免 Windows CRLF 导致 macOS 下执行失败
+*.sh text eol=lf
+Makefile text eol=lf
+control text eol=lf
+*.m text eol=lf
+*.yml text eol=lf
+*.txt text eol=lf
