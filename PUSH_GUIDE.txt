@@ -1,0 +1,123 @@
+云端编译 dylib —— 从当前状态开始的完整操作（已按你的账号定制）
+================================================================
+
+你的当前状态：
+  - 已登录 github.com，账号 Gitprg9988
+  - 还没有任何仓库（页面显示 No repositories found）
+本机已准备好：
+  - 工程目录：F:\软件\work\workbouddy数据\2026-12-12-10-16-36\AdBlocker
+  - 里面已有 AdBlocker.m / build.sh / Makefile / control / .github/workflows/build.yml
+  - Git 仓库已初始化、代码已提交、工作区干净（无需你再做 git init/commit）
+
+【重要】推送有两条路，二选一走完即可，不要混着来：
+  路线 A（推荐，新手友好）：GitHub Desktop 图形界面，不用敲命令、不用 token
+  路线 B（纯命令行）：网页建仓 + 生成 token + 3 条 git 命令
+两条路最终效果完全一样，都是把代码推到 github.com 触发自动编译。
+
+
+═══════════════════════════════════════════
+路线 A：GitHub Desktop（推荐）
+═══════════════════════════════════════════
+注意：走这条路就【不要】先在网页上建仓库，Desktop 会帮你建。
+
+1. 下载安装 GitHub Desktop：打开 https://desktop.github.com ，
+   点 "Download for Windows (x64)"，一路默认安装。
+
+2. 打开 GitHub Desktop，点右上角 "Sign in to GitHub.com"，
+   浏览器会跳到 GitHub 授权页，点 authorize / 确认即可（账号 Gitprg9988）。
+
+3. 回到 Desktop，菜单 File → Add Local Repository（快捷键 Ctrl+K）。
+
+4. 点 "Choose..."，选中这个文件夹：
+   F:\软件\work\workbouddy数据\2026-12-12-10-16-36\AdBlocker
+   （就是里面有 AdBlocker.m 的那个文件夹），然后点 "Add repository"。
+   如果弹窗说 "not a git repository"，说明选错文件夹了，重新选。
+
+5. 添加成功后，界面顶部仓库名处右侧会出现蓝色按钮 "Publish repository"，点它。
+
+6. 在弹出的窗口里：
+   - Name 填：adblocker （小写英文，别用中文）
+   - Description 可不填
+   - 【取消勾选】"Keep this code private"（保持公开，免费 Actions 额度够用）
+   - 点 "Publish Repository"
+
+7. 发布后顶部按钮变成 "Push origin"，点一下推送。
+   看到 "Push succeeded / 成功" 即完成。
+
+8. 打开浏览器进入 https://github.com/Gitprg9988/adblocker ，
+   点顶部 "Actions" 标签 → 直接进入下面《等编译、下载》一节。
+
+
+═══════════════════════════════════════════
+路线 B：纯命令行
+═══════════════════════════════════════════
+注意：走这条路需要先在网页建空仓库。
+
+第 B1 步：在网页创建空仓库
+  1. 在你当前这个 GitHub 首页，点页面下方 "Getting started" 卡片里的
+     绿色按钮 "Create your first code repository"；
+     （或者点页面右上角 "+" 图标 → "New repository"，效果一样）
+  2. 新建仓库页面：
+     - Repository name 填：adblocker （小写英文）
+     - 【不要】勾选 "Add a README file"
+     - 【不要】勾选 ".gitignore"
+     - 【不要】勾选 "License"
+       （三个都不勾，必须是完全空的仓库，否则推送会被拒绝）
+     - 可见性选 Public
+     - 点绿色 "Create repository"
+  3. 创建成功后，页面有一行 "…or push an existing repository from the command line"，
+     复制下面的地址，形如：
+     https://github.com/Gitprg9988/adblocker.git
+
+第 B2 步：生成推送用的 Token（GitHub 已不能用登录密码推送）
+  1. 点页面右上角你的头像（黑色圆脸图标）→ "Settings"
+  2. 左侧菜单拉到最底部 → "Developer settings"
+  3. → "Personal access tokens" → "Tokens (classic)"
+  4. 点 "Generate new token" → "Generate new token (classic)"
+  5. Note 填：adblocker ；Expiration 选 No expiration 或 90 days
+  6. 勾选 "repo" 这一大项（勾上它，子项会自动全勾）
+  7. 拉到最底部点 "Generate token"
+  8. 复制生成的那串 token（只显示这一次，先粘到记事本备用）
+
+第 B3 步：在本地推送
+  打开 Git Bash（开始菜单搜 "Git Bash"），逐行粘贴执行：
+  ---------------------------------------------------------------
+  cd "F:/软件/work/workbouddy数据/2026-12-12-10-16-36/AdBlocker"
+  git remote add origin https://github.com/Gitprg9988/adblocker.git
+  git branch -M main
+  git push -u origin main
+  ---------------------------------------------------------------
+  执行 git push 时会弹登录框：
+  - Username 填：Gitprg9988
+  - Password 填：第 B2 步生成的 token（不是 GitHub 登录密码！）
+  成功后会显示 "master -> main" 之类的字样。
+
+
+═══════════════════════════════════════════
+等编译、下载 dylib（两条路通用）
+═══════════════════════════════════════════
+1. 打开 https://github.com/Gitprg9988/adblocker → 顶部 "Actions" 标签。
+2. 会看到 "Build AdBlocker.dylib" 正在运行（黄色圆点转圈），点进去看实时日志。
+3. 约 1–3 分钟跑完变绿色对勾。若变红叉，点开看报错日志。
+4. 在本次运行页面往下拉，找到 "Artifacts" 区域 →
+   点 "AdBlocker.dylib" 下载一个 zip → 解压得到 AdBlocker.dylib。
+
+═══════════════════════════════════════════
+注入 iOS
+═══════════════════════════════════════════
+1. 把 AdBlocker.dylib 通过隔空投送 / 文件 App 传到 iPhone。
+2. 打开 TrollFools → 选目标 App → 注入 → 选这个 dylib。
+3. 重启目标 App，用 Console 搜 [AdBlocker]，
+   看到 "命中广告类 N 个，替换方法 M 个" 即表示插件生效。
+
+═══════════════════════════════════════════
+常见报错自查
+═══════════════════════════════════════════
+- Actions 没触发：确认推的是 main/master 分支；
+  或进 Actions 页点右侧 "Run workflow" 手动触发。
+- push 报 "repository not found / permission denied"：
+  检查仓库地址用户名是否为 Gitprg9988（区分大小写），token 是否勾了 repo 权限。
+- 编译报 "initializer element is not a compile-time constant"：
+  说明源码不是最新版（本目录已修复，重新推送即可）。
+- 下载不到 artifact：确认工作流最后一步 upload-artifact 没报错。
+- 编译失败把 Actions 日志贴出来，我帮你定位。
