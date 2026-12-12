@@ -11,7 +11,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14   # 自带 Xcode 15+ / iOS SDK
+    runs-on: macos-latest   # 自带 Xcode / iOS SDK，兼容性最好
     steps:
       - name: Checkout
         uses: actions/checkout@v4
