@@ -32,6 +32,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <stdlib.h>
@@ -56,6 +57,13 @@
 #endif
 #ifndef AB_ENABLE_LOG
 #define AB_ENABLE_LOG             1   // 日志（Console.app 搜 [AdBlocker]）
+#endif
+#ifndef AB_AUTOCLOSE_BRAND_SPLASH
+#define AB_AUTOCLOSE_BRAND_SPLASH 1   // 品牌启动页自动关闭（针对 App 自带 splash 页，非广告）
+                                      //   1=开启（约 1.2 秒后自动跳过）  0=关闭
+#endif
+#ifndef AB_BRAND_SPLASH_DELAY
+#define AB_BRAND_SPLASH_DELAY     1.2  // 品牌页展示多少秒后自动关闭
 #endif
 
 #define ABLog(fmt, ...) do { if (AB_ENABLE_LOG) NSLog(@"[AdBlocker] " fmt, ##__VA_ARGS__); } while (0)
@@ -466,6 +474,135 @@ static void ABHookNetwork(void) {
 }
 #endif
 
+#pragma mark - ── 品牌启动页自动关闭（App 自带的 splash 页，非广告）──
+#if AB_AUTOCLOSE_BRAND_SPLASH
+// 思路：找到类名像"启动页"的 UIViewController 子类，hook 它的 viewDidAppear:，
+// 在显示约 1.2 秒后尝试关闭。关闭方式按优先级：
+//   1) post "跳过启动页"类通知（部分 App 监听）
+//   2) 递归找 view 层级里标题含"跳过"的按钮并触发
+//   3) 调用 VC 上常见的"关闭/跳过/进入主页"无参方法
+// 全部 @try 保护，找不到就什么都不做（绝不影响 App 正常流程）。
+
+static BOOL ABLooksLikeSplashVC(NSString *name) {
+    NSArray *hints = @[@"splash", @"launch", @"guide", @"welcome", @"startup", @"advertViewController"];
+    NSString *low = [name lowercaseString];
+    for (NSString *h in hints) {
+        if ([low rangeOfString:h].location != NSNotFound) return YES;
+    }
+    return NO;
+}
+
+// 递归查找并执行"跳过"按钮
+static BOOL ABTapSkipButtonInView(UIView *view) {
+    if (!view) return NO;
+    for (UIView *sub in view.subviews) {
+        if ([sub isKindOfClass:[UIButton class]]) {
+            NSString *title = [(UIButton *)sub titleForState:UIControlStateNormal] ?: @"";
+            NSString *low = [title lowercaseString];
+            if ([low rangeOfString:@"跳过"].location != NSNotFound ||
+                [low rangeOfString:@"skip"].location != NSNotFound) {
+                ABLog(@"品牌页：点击跳过按钮 '%@'", title);
+                [(UIButton *)sub sendActionsForControlEvents:UIControlEventTouchUpInside];
+                return YES;
+            }
+        }
+        if (ABTapSkipButtonInView(sub)) return YES;
+    }
+    return NO;
+}
+
+// 尝试调用 VC 上常见的关闭方法（无参 void）
+static BOOL ABCallDismissMethodOnVC(id vc) {
+    NSArray *sels = @[@"skip", @"skipAction", @"close", @"closeAction", @"dismiss",
+                      @"dismissViewController", @"goHome", @"enterMain", @"finishLaunch",
+                      @"hideSplash", @"removeSplash", @"splashDidFinish"];
+    unsigned int count = 0;
+    Method *list = class_copyMethodList([vc class], &count);
+    BOOL did = NO;
+    for (NSString *name in sels) {
+        SEL sel = NSSelectorFromString(name);
+        for (unsigned int i = 0; i < count; i++) {
+            SEL s = method_getName(list[i]);
+            if (sel_isEqual(s, sel) && method_getNumberOfArguments(list[i]) == 2) {
+                ABLog(@"品牌页：调用关闭方法 %@", name);
+                @try { ((void (*)(id, SEL))objc_msgSend)(vc, sel); did = YES; } @catch (NSException *e) {}
+                break;
+            }
+            if (did) break;
+        }
+        if (did) break;
+    }
+    free(list);
+    return did;
+}
+
+static void ABAutoCloseBrandSplash(id vc) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(AB_BRAND_SPLASH_DELAY * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            @try {
+                if (![vc isKindOfClass:[UIViewController class]]) return;
+                UIView *v = [(UIViewController *)vc view];
+                if (!v || !v.window) return; // 已经不在屏幕上，不用管
+                ABLog(@"品牌页自动关闭：%@", NSStringFromClass([vc class]));
+                if (ABTapSkipButtonInView(v)) return;
+                if (ABCallDismissMethodOnVC(vc)) return;
+                // 兜底：dismiss 掉被 present 的启动页
+                if ([(UIViewController *)vc presentingViewController]) {
+                    ABLog(@"品牌页：dismissViewController");
+                    [(UIViewController *)vc dismissViewControllerAnimated:NO completion:nil];
+                }
+            } @catch (NSException *e) {
+                ABLog(@"品牌页自动关闭异常：%@", e.reason);
+            }
+        }
+    });
+}
+
+// hook 类名像启动页的 VC 的 viewDidAppear:
+static void ABHookBrandSplashVCs(void) {
+    int num = objc_getClassList(NULL, 0);
+    if (num <= 0) return;
+    Class *classes = (Class *)malloc(sizeof(Class) * (NSUInteger)num);
+    if (!classes) return;
+    num = objc_getClassList(classes, num);
+    Class uiVC = objc_getClass("UIViewController");
+
+    for (int i = 0; i < num; i++) {
+        Class cls = classes[i];
+        NSString *name = NSStringFromClass(cls);
+        if (!ABLooksLikeSplashVC(name)) continue;
+        // 确认是 UIViewController 子类
+        Class sup = class_getSuperclass(cls);
+        BOOL isVC = NO;
+        while (sup) {
+            if (sup == uiVC) { isVC = YES; break; }
+            sup = class_getSuperclass(sup);
+        }
+        if (!isVC) continue;
+
+        Method m = class_getInstanceMethod(cls, @selector(viewDidAppear:));
+        if (!m) continue;
+        // 去重：已 hook 过就跳过（constructor 与 1.5 秒补 hook 会各调用一次）
+        NSValue *key = [NSValue valueWithPointer:m];
+        if ([gHookedMethods containsObject:key]) continue;
+        // 只 hook 该类自身实现的 viewDidAppear:（用 method_setImplementation 影响该类）
+        IMP orig = method_getImplementation(m);
+        IMP blockIMP = imp_implementationWithBlock(^(id receiver, BOOL animated) {
+            // 先调用原实现
+            if (orig) ((void (*)(id, SEL, BOOL))orig)(receiver, @selector(viewDidAppear:), animated);
+            ABAutoCloseBrandSplash(receiver);
+        });
+        method_setImplementation(m, blockIMP);
+        [gHookedMethods addObject:key];
+        ABLog(@"已 hook 品牌启动页 %@ viewDidAppear:", name);
+        gHookedClassCount++;
+        gHookedMethodCount++;
+    }
+    free(classes);
+}
+#endif
+
 #pragma mark - ── 入口：dylib 被加载时自动执行 ──
 __attribute__((constructor)) static void ABInitialize(void) {
     @autoreleasepool {
@@ -475,6 +612,9 @@ __attribute__((constructor)) static void ABInitialize(void) {
 
         if (AB_ENABLE_INIT_HOOK) ABHookSDKInit();
         if (AB_ENABLE_AD_HOOK)  ABHookAdClasses();
+        #if AB_AUTOCLOSE_BRAND_SPLASH
+        ABHookBrandSplashVCs();
+        #endif
         #if AB_ENABLE_NETWORK_FILTER
         if (AB_ENABLE_NETWORK_FILTER) ABHookNetwork();
         #endif
@@ -483,11 +623,14 @@ __attribute__((constructor)) static void ABInitialize(void) {
               (unsigned long)gHookedClassCount, (unsigned long)gHookedMethodCount);
 
         // 延迟补一次 hook，覆盖个别运行时才注册类的 SDK（幂等，不会重复 hook）
-        if (AB_ENABLE_AD_HOOK) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                @autoreleasepool { ABHookAdClasses(); }
-            });
-        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                if (AB_ENABLE_AD_HOOK) ABHookAdClasses();
+                #if AB_AUTOCLOSE_BRAND_SPLASH
+                ABHookBrandSplashVCs();
+                #endif
+            }
+        });
     }
 }
