@@ -34,6 +34,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#include <stdlib.h>
 
 #pragma mark - ── 编译期开关（按需改成 0 再重新编译）──
 #ifndef AB_ENABLE_INIT_HOOK
@@ -140,12 +141,17 @@ static NSUInteger gHookedClassCount  = 0;
 
 #pragma mark - ── 工具：返回类型 ──
 static char ABReturnCode(Method m) {
-    const char *rt = method_getReturnType(m);
-    if (!rt) return 'v';
+    // 用 method_copyReturnType：各版本 SDK 通用（新版 SDK 的 method_getReturnType
+    // 已改为三参数缓冲区版本，直接调用会编译失败）。返回的字符串需 free。
+    char *owned = method_copyReturnType(m);
+    if (!owned) return 'v';
+    const char *rt = owned;
     // 跳过类型限定符 r n N o O R V
     while (*rt == 'r' || *rt == 'n' || *rt == 'N' ||
            *rt == 'o' || *rt == 'O' || *rt == 'R' || *rt == 'V') rt++;
-    return *rt;
+    char code = *rt;
+    free(owned);
+    return code;
 }
 
 // 依据返回类型生成一个"安全空 IMP"：对象→nil，BOOL→NO，数字→0，void→空
