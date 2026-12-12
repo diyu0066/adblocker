@@ -41,6 +41,13 @@
 #ifndef AB_ENABLE_INIT_HOOK
 #define AB_ENABLE_INIT_HOOK       0   // 初始化拦截（默认关闭：令 SDK init 返回 nil 可能触发宿主 App 主动退出/白屏）
 #endif
+#ifndef AB_SPLASH_MODE
+#define AB_SPLASH_MODE            2   // 开屏广告处理模式：
+                                      //   0 = 常规 hook（广告消失，但 App 等回调超时 3~8 秒才进主页）
+                                      //   1 = 跳过开屏（启动快，但开屏广告会显示）
+                                      //   2 = 快速失败（默认：hook 开屏加载方法，并主动触发 delegate 的失败回调，
+                                      //       让 App 立即进主页且不显示广告；兼容性风险略高，见日志）
+#endif
 #ifndef AB_ENABLE_AD_HOOK
 #define AB_ENABLE_AD_HOOK         1   // 广告加载/展示拦截（建议开）
 #endif
@@ -199,13 +206,94 @@ static IMP ABSafeIMPForMethod(Method m) {
     }
 }
 
+#pragma mark - ── 开屏快速失败：主动触发 delegate 的错误回调 ──
+// 原理：hook 开屏的 load 方法后不"静默返回"，而是找到广告对象的 delegate，
+// 遍历其实现的回调方法，启发式识别"失败/错误/关闭"回调并立即调用一次，
+// 让宿主 App 走失败分支直接进主页，避免等 SDK 超时（3~8 秒）。
+// 由于各家 SDK 回调签名不同，这里用 @try + 参数个数校验做保护。
+static void ABFireSplashFailure(id adObject) {
+    if (!adObject) return;
+    @try {
+        // 1) 取 delegate（多数 SDK 用 delegate 属性；也有用 adDelegate 等）
+        id delegate = nil;
+        NSArray *keys = @[@"delegate", @"adDelegate", @"splashDelegate"];
+        for (NSString *k in keys) {
+            // 每个 key 单独 try：某个 key 不存在时继续尝试下一个
+            @try {
+                id v = [adObject valueForKey:k];
+                if (v && v != adObject) { delegate = v; break; }
+            } @catch (NSException *inner) {
+                // 该 key 不存在，继续下一个
+            }
+        }
+        if (!delegate) {
+            ABLog(@"开屏快速失败：未找到 delegate，回退为静默返回");
+            return;
+        }
+
+        // 2) 在 delegate 的类里找失败回调（方法名含 fail/error 等关键词）
+        Class dc = [delegate class];
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(dc, &count);
+        IMP fireIMP = NULL;
+        SEL fireSEL = NULL;
+        NSString *fireName = nil;
+        for (unsigned int i = 0; i < count; i++) {
+            SEL sel = method_getName(methods[i]);
+            NSString *sn = NSStringFromSelector(sel);
+            NSString *lower = [sn lowercaseString];
+            BOOL isFailure = ([lower rangeOfString:@"fail"].location != NSNotFound) ||
+                             ([lower rangeOfString:@"error"].location != NSNotFound) ||
+                             ([lower rangeOfString:@"didclose"].location != NSNotFound);
+            if (!isFailure) continue;
+            // 只接受参数个数 <= 4（self,_cmd + 最多 2 个参数）的回调，避免签名不匹配
+            if (method_getNumberOfArguments(methods[i]) > 4) continue;
+            fireIMP = method_getImplementation(methods[i]);
+            fireSEL = sel;
+            fireName = sn;
+            break;
+        }
+        free(methods);
+        if (!fireIMP || !fireSEL) {
+            ABLog(@"开屏快速失败：delegate 未实现失败回调，回退为静默返回");
+            return;
+        }
+
+        // 3) 调用回调（参数个数最多 4：self,_cmd,广告对象,error)，强制主线程
+        ABLog(@"开屏快速失败：触发 %@", fireName);
+        void (^fire)(void) = ^{
+            @try {
+                ((void (*)(id, SEL, id, id))objc_msgSend)(delegate, fireSEL, adObject, nil);
+            } @catch (NSException *e) {
+                ABLog(@"开屏快速失败：回调调用异常 %@", e.reason);
+            }
+        };
+        if ([NSThread isMainThread]) {
+            fire();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), fire);
+        }
+    } @catch (NSException *e) {
+        ABLog(@"开屏快速失败：探测异常 %@", e.reason);
+    }
+}
+
 #pragma mark - ── 核心：hook 一个 Method ──
-static void ABHookMethod(Method m, NSString *context) {
+// isSplashLoad=YES 时，用"触发失败回调"的 IMP 替代静默返回（仅开屏的 load 方法）
+static void ABHookMethod(Method m, NSString *context, BOOL isSplashLoad) {
     if (!m) return;
     NSValue *key = [NSValue valueWithPointer:m];
     if ([gHookedMethods containsObject:key]) return;
 
-    IMP safe = ABSafeIMPForMethod(m);
+    IMP safe = NULL;
+    if (isSplashLoad && ABReturnCode(m) == 'v') {
+        // 开屏加载方法（void 返回）：替换为"触发失败回调"的 block
+        safe = imp_implementationWithBlock(^(id receiver) {
+            ABFireSplashFailure(receiver);
+        });
+    } else {
+        safe = ABSafeIMPForMethod(m);
+    }
     if (!safe) {
         ABLog(@"跳过(复杂返回类型) %@ %@", context, NSStringFromSelector(method_getName(m)));
         return;
@@ -225,7 +313,7 @@ static void ABHookSDKInit(void) {
         Method m = class_getClassMethod(cls, sel);
         if (!m) continue;
         gHookedClassCount++;
-        ABHookMethod(m, [NSString stringWithFormat:@"+[%s %s]", t->cls, t->sel]);
+        ABHookMethod(m, [NSString stringWithFormat:@"+[%s %s]", t->cls, t->sel], NO);
     }
 }
 
@@ -235,6 +323,12 @@ static BOOL ABIsAdClass(NSString *name) {
         if ([name hasPrefix:kAdClassPrefixes[i]]) return YES;
     }
     return NO;
+}
+
+// 开屏广告类识别：hook 开屏的加载方法会让 App 等回调超时才进主页（3~8 秒卡顿）。
+// 各 SDK 开屏类普遍含 Splash 这个词，用不区分大小写的子串识别。
+static BOOL ABIsSplashClass(NSString *name) {
+    return [name rangeOfString:@"splash" options:NSCaseInsensitiveSearch].location != NSNotFound;
 }
 
 static BOOL ABSelectorMatches(NSString *sel) {
@@ -253,7 +347,8 @@ static BOOL ABSelectorMatches(NSString *sel) {
     return NO;
 }
 
-static void ABHookMethodList(Class cls, NSString *cname, BOOL isMeta) {
+// isSplashClass: 该类是否为开屏类；fastFailSplashLoad: 是否对开屏的 load 方法用"快速失败"IMP
+static void ABHookMethodList(Class cls, NSString *cname, BOOL isMeta, BOOL isSplashClass, BOOL fastFailSplashLoad) {
     unsigned int count = 0;
     Method *list = class_copyMethodList(cls, &count);
     if (!list) return;
@@ -263,7 +358,11 @@ static void ABHookMethodList(Class cls, NSString *cname, BOOL isMeta) {
         if (ABIsRuntimeSpecial(s)) continue;
         NSString *sel = NSStringFromSelector(s);
         if (ABSelectorMatches(sel)) {
-            ABHookMethod(m, [NSString stringWithFormat:@"%@[%@ %@]", isMeta ? @"+" : @"-", cname, sel]);
+            // 开屏类 + 快速失败模式 + 是加载方法 → 用会触发失败回调的 IMP
+            BOOL splashLoad = fastFailSplashLoad && isSplashClass &&
+                              ([sel hasPrefix:@"loadAd"] || [sel hasPrefix:@"loadSplash"] ||
+                               [sel isEqualToString:@"load"] || [sel hasPrefix:@"requestAd"]);
+            ABHookMethod(m, [NSString stringWithFormat:@"%@[%@ %@]", isMeta ? @"+" : @"-", cname, sel], splashLoad);
         }
     }
     free(list);
@@ -276,19 +375,28 @@ static void ABHookAdClasses(void) {
     if (!classes) return;
     num = objc_getClassList(classes, num);
 
+    BOOL splashModeSkip = (AB_SPLASH_MODE == 1);
+    BOOL splashModeFastFail = (AB_SPLASH_MODE == 2);
+
     for (int i = 0; i < num; i++) {
         Class cls = classes[i];
         NSString *name = NSStringFromClass(cls);
         if (!ABIsAdClass(name)) continue;
+        BOOL isSplash = ABIsSplashClass(name);
+
+        // 模式 1：完全跳过开屏类（启动快，但开屏广告会显示）
+        if (splashModeSkip && isSplash) {
+            ABLog(@"跳过开屏类 %@（模式1：保留开屏显示）", name);
+            continue;
+        }
         gHookedClassCount++;
 
         // 安全：只 hook 广告类自身声明的方法。
         // 【不要】沿继承链向上 hook 到 NSObject——广告 view 类往往继承自
         // UIViewController/UIView，那样会误伤 UIKit 的 viewDidLoad / showViewController
         // 等系统方法，导致宿主 App 白屏或无法进入。
-        ABHookMethodList(cls, name, NO);
-        // 类方法只 hook 命中广告前缀的（SDK 初始化入口），且 Layer1 已默认关闭时不主动改 init
-        ABHookMethodList(object_getClass(cls), name, YES);
+        ABHookMethodList(cls, name, NO, isSplash, splashModeFastFail);
+        ABHookMethodList(object_getClass(cls), name, YES, isSplash, NO);
     }
     free(classes);
 }
