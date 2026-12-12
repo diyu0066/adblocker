@@ -35,10 +35,11 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <stdlib.h>
+#include <string.h>
 
 #pragma mark - ── 编译期开关（按需改成 0 再重新编译）──
 #ifndef AB_ENABLE_INIT_HOOK
-#define AB_ENABLE_INIT_HOOK       1   // 初始化拦截（建议开）
+#define AB_ENABLE_INIT_HOOK       0   // 初始化拦截（默认关闭：令 SDK init 返回 nil 可能触发宿主 App 主动退出/白屏）
 #endif
 #ifndef AB_ENABLE_AD_HOOK
 #define AB_ENABLE_AD_HOOK         1   // 广告加载/展示拦截（建议开）
@@ -80,23 +81,46 @@ static NSString *const kAdClassPrefixes[] = {
 };
 static const NSUInteger kAdClassPrefixesCount = sizeof(kAdClassPrefixes) / sizeof(kAdClassPrefixes[0]);
 
-#pragma mark - ── 配置：需要废掉的方法名关键词 ──
-// 只在上表命中的广告类内部匹配，不会作用于宿主业务类。
-static NSString *const kAdMethodKeywords[] = {
-    // 加载 / 请求
-    @"loadAd", @"loadAdData", @"load", @"requestAd", @"request", @"fetchAd",
-    @"fetch", @"getAd", @"loadSplash", @"loadReward", @"loadNative",
-    @"loadInterstitial", @"loadBanner", @"loadFull", @"preload",
-    // 展示 / 呈现
-    @"show", @"showAd", @"present", @"presentAd", @"display", @"displayAd",
-    @"render", @"showSplash", @"showReward", @"showInterstitial",
+#pragma mark - ── 配置：需要废掉的方法名（精确白名单）──
+// 安全策略：只用「精确方法名」或「明确广告动作前缀」，绝不用裸 load/show/present
+// 这类通用词做子串匹配——否则 viewDidLoad/showViewController 等系统方法会被误伤，
+// 导致宿主 App 白屏或无法进入。
+static NSString *const kAdMethodExact[] = {
+    // 加载 / 请求（精确名）
+    @"loadAd", @"loadAdData", @"loadAdWithCount:", @"loadAdDataWithCount:",
+    @"requestAd", @"requestAdData", @"fetchAd", @"getAd",
+    // 展示（精确名）
+    @"showAd", @"showAdFromRootViewController:", @"presentAd", @"presentAdViewController",
+    @"showSplashAd", @"showRewardVideoAd", @"showInterstitialAd", @"showNativeAd",
 };
-static const NSUInteger kAdMethodKeywordsCount = sizeof(kAdMethodKeywords) / sizeof(kAdMethodKeywords[0]);
+static const NSUInteger kAdMethodExactCount = sizeof(kAdMethodExact) / sizeof(kAdMethodExact[0]);
 
-// 命中以下前缀的方法一律跳过（防止把内部工具方法误伤成空导致异常）
-static NSString *const kSkipMethodPrefixes[] = {
-    @"loadView", @"loadNib", @"loadRequest", @"showAlert", @"presentViewController",
+// 明确的广告动作前缀（用 hasPrefix，且前面已确认类名是广告 SDK 类）
+static NSString *const kAdMethodPrefixes[] = {
+    @"loadAd", @"loadSplash", @"loadReward", @"loadNative", @"loadInter",
+    @"loadBanner", @"loadFullScreen", @"requestAd", @"fetchAd",
+    @"showAd", @"showSplash", @"showReward", @"showInter", @"showNative",
+    @"presentAd",
 };
+static const NSUInteger kAdMethodPrefixesCount = sizeof(kAdMethodPrefixes) / sizeof(kAdMethodPrefixes[0]);
+
+// 命中以下前缀的方法一律跳过（系统生命周期/关键 UI 方法，绝不能动）
+static NSString *const kSkipMethodPrefixes[] = {
+    @"loadView", @"viewDidLoad", @"viewWillAppear", @"viewDidAppear",
+    @"viewWillLayout", @"viewDidLayout", @"layoutSubviews", @"drawRect",
+    @"loadNib", @"loadRequest", @"showAlert", @"showViewController",
+    @"presentViewController", @"dismissViewController",
+    @"init", @"dealloc",
+};
+
+// 精确排除的运行时特殊方法（类/实例都排除）
+static BOOL ABIsRuntimeSpecial(SEL sel) {
+    const char *n = sel_getName(sel);
+    return strcmp(n, "load") == 0 || strcmp(n, "initialize") == 0 ||
+           strcmp(n, "alloc") == 0 || strcmp(n, "new") == 0 ||
+           strcmp(n, "class") == 0  || strcmp(n, "retain") == 0 ||
+           strcmp(n, "release") == 0 || strcmp(n, "autorelease") == 0;
+}
 static const NSUInteger kSkipMethodPrefixesCount = sizeof(kSkipMethodPrefixes) / sizeof(kSkipMethodPrefixes[0]);
 
 #pragma mark - ── 配置：Layer1 精确的 SDK 初始化类方法 ──
@@ -214,11 +238,17 @@ static BOOL ABIsAdClass(NSString *name) {
 }
 
 static BOOL ABSelectorMatches(NSString *sel) {
+    // 1) 系统/生命周期方法优先跳过（最高优先级）
     for (NSUInteger i = 0; i < kSkipMethodPrefixesCount; i++) {
         if ([sel hasPrefix:kSkipMethodPrefixes[i]]) return NO;
     }
-    for (NSUInteger i = 0; i < kAdMethodKeywordsCount; i++) {
-        if ([sel rangeOfString:kAdMethodKeywords[i] options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
+    // 2) 精确广告方法名
+    for (NSUInteger i = 0; i < kAdMethodExactCount; i++) {
+        if ([sel isEqualToString:kAdMethodExact[i]]) return YES;
+    }
+    // 3) 明确的广告动作前缀（hasPrefix，非子串）
+    for (NSUInteger i = 0; i < kAdMethodPrefixesCount; i++) {
+        if ([sel hasPrefix:kAdMethodPrefixes[i]]) return YES;
     }
     return NO;
 }
@@ -229,7 +259,9 @@ static void ABHookMethodList(Class cls, NSString *cname, BOOL isMeta) {
     if (!list) return;
     for (unsigned int i = 0; i < count; i++) {
         Method m = list[i];
-        NSString *sel = NSStringFromSelector(method_getName(m));
+        SEL s = method_getName(m);
+        if (ABIsRuntimeSpecial(s)) continue;
+        NSString *sel = NSStringFromSelector(s);
         if (ABSelectorMatches(sel)) {
             ABHookMethod(m, [NSString stringWithFormat:@"%@[%@ %@]", isMeta ? @"+" : @"-", cname, sel]);
         }
@@ -250,13 +282,13 @@ static void ABHookAdClasses(void) {
         if (!ABIsAdClass(name)) continue;
         gHookedClassCount++;
 
-        // 沿继承链向上，把继承来的广告方法也覆盖掉（SDK 基类通常也命中前缀）
-        Class cur = cls;
-        while (cur && cur != [NSObject class]) {
-            ABHookMethodList(cur, NSStringFromClass(cur), NO);
-            cur = class_getSuperclass(cur);
-        }
-        ABHookMethodList(object_getClass(cls), name, YES); // 该类自身的类方法兜底
+        // 安全：只 hook 广告类自身声明的方法。
+        // 【不要】沿继承链向上 hook 到 NSObject——广告 view 类往往继承自
+        // UIViewController/UIView，那样会误伤 UIKit 的 viewDidLoad / showViewController
+        // 等系统方法，导致宿主 App 白屏或无法进入。
+        ABHookMethodList(cls, name, NO);
+        // 类方法只 hook 命中广告前缀的（SDK 初始化入口），且 Layer1 已默认关闭时不主动改 init
+        ABHookMethodList(object_getClass(cls), name, YES);
     }
     free(classes);
 }
