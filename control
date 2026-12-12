@@ -1,0 +1,9 @@
+Package: com.pcxx.adblocker
+Name: AdBlocker
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: 巨魔可注入去广告插件，屏蔽美数/穿山甲/优量汇/快手/百度/鲸鸿动能/LiteMob 广告 SDK。纯 Objective-C Runtime 实现，零外部依赖。
+Maintainer: PCXX
+Author: PCXX
+Section: Tweaks
+Depends: 
