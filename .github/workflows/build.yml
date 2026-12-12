@@ -1,0 +1,39 @@
+name: Build AdBlocker.dylib
+
+# 免费云端编译：GitHub 提供的 macOS runner 自带 Xcode 与 iOS SDK。
+# 用法：把整个 AdBlocker 目录作为仓库推送到 GitHub，本工作流会自动运行，
+#      在 Actions 页面右上角 Artifacts 下载编译好的 AdBlocker.dylib。
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:   # 也支持在 Actions 页面手动点 Run
+
+jobs:
+  build:
+    runs-on: macos-14   # 自带 Xcode 15+ / iOS SDK
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build dylib (arm64 + arm64e)
+        run: |
+          # 双保险：即使检出时被转成 CRLF，也先去掉行尾回车符（tr 在 BSD/GNU 通用）
+          tr -d '\r' < build.sh > build.sh.lf && mv build.sh.lf build.sh
+          chmod +x build.sh
+          bash build.sh
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AdBlocker.dylib
+          path: AdBlocker.dylib
+          if-no-files-found: error
